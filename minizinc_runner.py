@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import unicodedata
@@ -90,6 +91,47 @@ def _find_value(payload: dict, aliases: set[str]):
     return None
 
 
+def _decode_text_output(output: str, data: ProjectData) -> dict | None:
+    if "Matriz de Movimientos x[i,j]:" not in output:
+        return None
+
+    def require_match(pattern: str, label: str) -> re.Match:
+        match = re.search(pattern, output, re.IGNORECASE | re.MULTILINE)
+        if match is None:
+            raise MiniZincError(f"No se encontró {label} en la salida de MiniZinc.")
+        return match
+
+    polarization = require_match(
+        r"Polarizacion Minima \(pol\):\s*([^\s]+)", "la polarización"
+    )
+    budget = require_match(r"Costo Total Consumido:\s*([^\s/]+)", "el costo total")
+    movements_count = re.search(
+        r"Movimientos Totales:\s*([^\s/]+)", output, re.IGNORECASE
+    )
+    population = re.search(
+        r"Poblacion Final \(pf\):\s*(\[[^\]]*\])", output, re.IGNORECASE
+    )
+
+    matrix_text = output.split("Matriz de Movimientos x[i,j]:", 1)[1]
+    matrix_rows = [line.split() for line in matrix_text.splitlines() if line.strip()]
+    if len(matrix_rows) < data.m:
+        raise MiniZincError(f"La matriz x debe tener {data.m} filas en la salida del modelo.")
+
+    result = {
+        "polarization_final": polarization.group(1),
+        "x": matrix_rows[: data.m],
+        "budget_used": budget.group(1),
+    }
+    if population is not None:
+        try:
+            result["p_final"] = json.loads(population.group(1))
+        except json.JSONDecodeError as exc:
+            raise MiniZincError("La población final no tiene un formato válido.") from exc
+    if movements_count is not None:
+        result["moves_total"] = movements_count.group(1)
+    return result
+
+
 def _as_finite_float(value, label: str) -> float:
     try:
         number = float(value)
@@ -114,9 +156,19 @@ def _as_integer_vector(value, count: int, label: str) -> tuple[int, ...]:
 
 def _decode_result(stdout: str, data: ProjectData) -> OptimizationResult:
     candidates = []
+    text_outputs = []
     for line in stdout.splitlines():
         try:
-            candidates.extend(_json_values(json.loads(line)))
+            decoded = json.loads(line)
+            candidates.extend(_json_values(decoded))
+            if isinstance(decoded, dict):
+                output = decoded.get("output")
+                if isinstance(output, dict):
+                    text_outputs.extend(
+                        value
+                        for value in (output.get("default"), output.get("raw"))
+                        if isinstance(value, str)
+                    )
         except json.JSONDecodeError:
             continue
     if not candidates:
@@ -124,6 +176,13 @@ def _decode_result(stdout: str, data: ProjectData) -> OptimizationResult:
             candidates.extend(_json_values(json.loads(stdout)))
         except json.JSONDecodeError:
             pass
+
+    text_candidates = [
+        candidate
+        for output in text_outputs
+        if (candidate := _decode_text_output(output, data)) is not None
+    ]
+    candidates = text_candidates + candidates
 
     solver_statuses = [
         str(payload.get("status", ""))
@@ -174,7 +233,7 @@ def _decode_result(stdout: str, data: ProjectData) -> OptimizationResult:
         moves_value = _find_value(payload, _ALIASES["moves_total"])
         if moves_value is None:
             moves_total = sum(
-                movements[i][j]
+                movements[i][j] * abs(i - j)
                 for i in range(data.m)
                 for j in range(data.m)
                 if i != j
@@ -208,6 +267,13 @@ def _find_minizinc() -> str:
         return executable
     if Path(configured).is_file():
         return str(Path(configured))
+    if configured == "minizinc":
+        for path_entry in os.environ.get("PATH", "").split(os.pathsep):
+            directory = Path(path_entry)
+            if directory.name.casefold() == "bin":
+                executable = directory.parent / "minizinc.exe"
+                if executable.is_file():
+                    return str(executable)
     raise MiniZincError(
         "No se encontró MiniZinc. Instálalo y agrega minizinc al PATH, "
         "o define MINIZINC_BIN con la ruta del ejecutable."
@@ -217,24 +283,33 @@ def _find_minizinc() -> str:
 def run_minizinc(
     data: ProjectData,
     app_directory: str | Path,
+    *,
+    time_limit_ms: int | None = None,
 ) -> tuple[OptimizationResult, Path]:
+    if time_limit_ms is not None and time_limit_ms <= 0:
+        raise ValueError("time_limit_ms debe ser un entero positivo.")
+
     directory = Path(app_directory)
-    model_path = directory / "Proyecto.mzn"
-    dzn_path = write_dzn(data, directory / "DatosProyecto.dzn")
-    if not model_path.is_file():
+    model_directory = next(
+        (
+            candidate
+            for candidate in (directory.parent, directory)
+            if (candidate / "Proyecto.mzn").is_file()
+        ),
+        None,
+    )
+    if model_directory is None:
         raise MiniZincError(
-            f"No se encontró el modelo requerido: {model_path}. "
-            "Coloca Proyecto.mzn en la carpeta de la aplicación."
+            "No se encontró Proyecto.mzn ni en la carpeta de la aplicación "
+            f"({directory}) ni en su carpeta padre ({directory.parent})."
         )
 
-    command = [
-        _find_minizinc(),
-        "--solver",
-        "gecode",
-        "--json-stream",
-        str(model_path),
-        str(dzn_path),
-    ]
+    model_path = model_directory / "Proyecto.mzn"
+    dzn_path = write_dzn(data, model_directory / "DatosProyecto.dzn")
+    command = [_find_minizinc(), "--solver", "gecode", "--json-stream"]
+    if time_limit_ms is not None:
+        command.extend(["--time-limit", str(time_limit_ms)])
+    command.extend([str(model_path), str(dzn_path)])
     try:
         completed = subprocess.run(
             command,
@@ -243,6 +318,7 @@ def run_minizinc(
             encoding="utf-8",
             errors="replace",
             check=False,
+            cwd=model_directory,
         )
     except OSError as exc:
         raise MiniZincError(f"No se pudo iniciar MiniZinc: {exc}") from exc

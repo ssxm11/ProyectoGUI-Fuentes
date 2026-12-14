@@ -9,25 +9,38 @@
    python -m pip install -r requirements.txt
    ```
 
-3. Coloca el modelo `Proyecto.mzn` en esta misma carpeta. El modelo debe
-   aceptar `DatosProyecto.dzn` y emitir una solución JSON que incluya
-   `polarization_final`, la matriz `x` y `budget_used`. También puede emitir `p_final`
-   y `moves_total`. Se aceptan las variantes españolas indicadas
-   por el adaptador de resultados.
+3. Coloca el modelo `Proyecto.mzn` en la carpeta raíz del proyecto (un nivel
+   arriba de `ProyectoGUIFuentes`); también se acepta en esta misma carpeta.
+   El adaptador acepta la salida de texto del modelo actual y salida JSON con
+   polarización, matriz `x` y costo consumido.
 4. Ejecuta:
 
    ```powershell
-   python app.py
+   python gui_app.py
    ```
+
+   `python app.py` sigue disponible como lanzador compatible.
+
+5. Ejecuta las pruebas unitarias y de integración desde esta carpeta:
+
+   ```powershell
+   python -m unittest discover -v
+   ```
+
+   Las pruebas de integración resuelven el ejemplo de
+   `DatosProyecto/ejemplo_enunciado.mpl` y las cinco instancias de `MisInstancias/`
+   usando MiniZinc y Gecode. Cada instancia del resumen usa un límite de 15
+   segundos; se valida la factibilidad, pero ese límite no certifica optimalidad.
 
 El selector `.mpl` y la resolución MiniZinc se ejecutan en hilos secundarios.
 Los errores de formato, configuración o ejecución se muestran en la interfaz.
-El archivo `DatosProyecto.dzn` se crea en esta carpeta al iniciar la resolución.
+El programa busca primero `Proyecto.mzn` en la carpeta raíz y guarda allí
+`DatosProyecto.dzn`, junto al modelo. Si no está, busca ambos en la carpeta GUI.
 
 ## Formato de entrada
 
 El archivo `.mpl` debe tener exactamente `m + 7` líneas: `n`, `m`, los
 vectores `p`, `v` y `ce`, las `m` filas de la matriz `c`, `ct` y `MaxMovs`.
-Los vectores y filas de la matriz usan comas como separador. `p` debe sumar
-`n`; `v_i` se valida dentro del rango `[0, 5]`; los costos y límites deben ser
-no negativos.
+Los vectores y filas de la matriz usan comas como separador. `n` debe ser
+positivo, `p` debe sumar `n`, y los valores `v_i` deben estar ordenados dentro
+del rango `[0, 1]`. Los costos y límites deben ser no negativos.

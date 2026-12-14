@@ -70,8 +70,8 @@ def parse_mpl_text(contents: str) -> ProjectData:
 
     n = _parse_integer(lines[0], 1, "n")
     m = _parse_integer(lines[1], 2, "m")
-    if n < 0:
-        raise MplFormatError("Línea 1: n no puede ser negativo.")
+    if n < 1:
+        raise MplFormatError("Línea 1: n debe ser al menos 1.")
     if m < 1:
         raise MplFormatError("Línea 2: m debe ser al menos 1.")
 
@@ -91,8 +91,10 @@ def parse_mpl_text(contents: str) -> ProjectData:
         )
 
     v = _parse_csv(lines[3], 4, "v", m, _parse_float)
-    if any(value < 0 or value > 5 for value in v):
-        raise MplFormatError("Línea 4: cada valor v_i debe estar en el rango [0, 5].")
+    if any(value < 0 or value > 1 for value in v):
+        raise MplFormatError("Línea 4: cada valor v_i debe estar en el rango [0, 1].")
+    if any(left > right for left, right in zip(v, v[1:])):
+        raise MplFormatError("Línea 4: los valores v_i deben estar ordenados.")
 
     ce = _parse_csv(lines[4], 5, "ce", m, _parse_float)
     if any(value < 0 for value in ce):
