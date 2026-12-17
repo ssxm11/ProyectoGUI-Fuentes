@@ -4,15 +4,16 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 import pygame
 
-from gui_app import COLOR_MAGENTA, MinPolApp
-from minizinc_runner import run_minizinc
-from mpl_parser import read_mpl_file, to_dzn, write_dzn
+from gui_app import COLOR_ACCENT, COLOR_MAGENTA, MinPolApp
+from minizinc_runner import OptimizationResult, TIMEOUT_STATUS_MESSAGE, run_minizinc
+from mpl_parser import ProjectData, read_mpl_file, to_dzn, write_dzn
 
 
 GUI_DIRECTORY = Path(__file__).resolve().parents[1]
@@ -29,6 +30,30 @@ class MinPolIntegrationTests(unittest.TestCase):
         shutil.copy2(MODEL_PATH, project / "Proyecto.mzn")
         (project / "ProyectoGUIFuentes").mkdir()
         return project / "ProyectoGUIFuentes"
+
+    def _matrix_app(self, count: int) -> MinPolApp:
+        app = MinPolApp()
+        populations = tuple(1 for _ in range(count))
+        app.data = ProjectData(
+            count,
+            count,
+            populations,
+            tuple(index / max(1, count - 1) for index in range(count)),
+            tuple(1.0 for _ in range(count)),
+            tuple(tuple(0.0 for _ in range(count)) for _ in range(count)),
+            1000.0,
+            1000,
+        )
+        movements = [[0 for _ in range(count)] for _ in range(count)]
+        movements[-1][-1] = 5
+        app.result = OptimizationResult(
+            0.0,
+            populations,
+            tuple(tuple(row) for row in movements),
+            0.0,
+            0,
+        )
+        return app
 
     def test_official_example_generates_valid_dzn_and_expected_solution(self):
         data = read_mpl_file(OFFICIAL_EXAMPLE)
@@ -76,6 +101,127 @@ class MinPolIntegrationTests(unittest.TestCase):
             self.assertFalse(app.loading)
             self.assertIn("Línea 3", app.status)
             self.assertEqual(app.status_color, COLOR_MAGENTA)
+        finally:
+            pygame.quit()
+
+    def test_chart_uses_rounded_y_scale_for_large_populations(self):
+        app = MinPolApp()
+        app.data = ProjectData(
+            500,
+            2,
+            (380, 120),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            ((0.0, 0.0), (0.0, 0.0)),
+            0.0,
+            0,
+        )
+        try:
+            with patch.object(app, "_text", wraps=app._text) as draw_text:
+                app._draw_chart_panel()
+
+            rendered_text = [call.args[0] for call in draw_text.call_args_list]
+            self.assertIn("Población (personas)", rendered_text)
+            self.assertTrue(
+                all(str(tick) in rendered_text for tick in (0, 80, 160, 240, 320, 400))
+            )
+        finally:
+            pygame.quit()
+
+    def test_chart_maximum_rounds_up_to_a_readable_value(self):
+        self.assertEqual(MinPolApp._chart_maximum(380), 400)
+        self.assertEqual(MinPolApp._chart_maximum(18), 20)
+        self.assertEqual(MinPolApp._chart_maximum(500), 500)
+
+    def test_timeout_solution_is_reported_as_feasible_not_as_error(self):
+        app = MinPolApp()
+        result = OptimizationResult(1.25, (5, 5), ((0, 2), (1, 0)), 8.5, 3, True)
+        try:
+            app.solving = True
+            app.events.put(("solved", (result, Path("DatosProyecto.dzn"))))
+            app._process_worker_events()
+
+            self.assertIs(app.result, result)
+            self.assertEqual(app.status, TIMEOUT_STATUS_MESSAGE)
+            self.assertEqual(app.status_color, COLOR_ACCENT)
+            self.assertFalse(app.solving)
+            with patch.object(app, "_text", wraps=app._text) as draw_text:
+                app._draw_results_panel()
+            self.assertIn(
+                "Solución Factible (Timeout 2 min)",
+                [call.args[0] for call in draw_text.call_args_list],
+            )
+        finally:
+            pygame.quit()
+
+    def test_movement_matrix_shows_all_opinions_with_sticky_headers_and_hover(self):
+        app = self._matrix_app(15)
+        viewport = app._movement_table_viewport()
+        self.assertEqual(app._movement_cell_size(), 36)
+        try:
+            app._scroll_movement_table(0, 10_000)
+            app.mouse_position = (
+                viewport.x + 14 * app._movement_cell_size() + 10,
+                viewport.y
+                + 14 * app._movement_cell_size()
+                - app.matrix_scroll_y
+                + 10,
+            )
+            with patch.object(
+                app, "_center_matrix_text", wraps=app._center_matrix_text
+            ) as draw_centered, patch.object(
+                app, "_draw_matrix_tooltip", wraps=app._draw_matrix_tooltip
+            ) as draw_tooltip:
+                app._draw_movements_panel()
+
+            labels = [call.args[0] for call in draw_centered.call_args_list]
+            self.assertTrue(all(f"Op {index}" in labels for index in range(1, 16)))
+            draw_tooltip.assert_called_once_with(
+                "Op 15 -> Op 15: 5 personas", *app.mouse_position
+            )
+            self.assertGreater(app.matrix_scroll_y, 0)
+        finally:
+            pygame.quit()
+
+    def test_movement_matrix_mouse_wheel_scrolls_both_axes(self):
+        app = self._matrix_app(80)
+        viewport = app._movement_table_viewport()
+        try:
+            pygame.event.clear()
+            pygame.event.post(
+                pygame.event.Event(
+                    pygame.MOUSEWHEEL,
+                    {
+                        "x": 0,
+                        "y": -1,
+                        "mod": pygame.KMOD_SHIFT,
+                        "pos": viewport.center,
+                    },
+                )
+            )
+            app._process_events()
+
+            self.assertGreater(app.matrix_scroll_x, 0)
+            self.assertEqual(app.matrix_scroll_y, 0)
+
+            pygame.event.post(
+                pygame.event.Event(
+                    pygame.MOUSEWHEEL,
+                    {"x": 0, "y": -1, "mod": 0, "pos": viewport.center},
+                )
+            )
+            app._process_events()
+            self.assertGreater(app.matrix_scroll_y, 0)
+
+            previous_scroll = app.matrix_scroll_y
+            pygame.event.post(
+                pygame.event.Event(
+                    pygame.MOUSEBUTTONDOWN,
+                    {"button": 5, "pos": viewport.center},
+                )
+            )
+            app._process_events()
+            self.assertGreater(app.matrix_scroll_y, previous_scroll)
         finally:
             pygame.quit()
 

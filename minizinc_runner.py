@@ -15,6 +15,17 @@ import unicodedata
 from mpl_parser import ProjectData, write_dzn
 
 
+MINIZINC_TIME_LIMIT_MS = 120_000
+SUBPROCESS_TIMEOUT_SECONDS = 125
+TIMEOUT_STATUS_MESSAGE = (
+    "Tiempo límite de 2 minutos alcanzado. "
+    "Mostrando la mejor solución factible encontrada."
+)
+TIMEOUT_NO_SOLUTION_MESSAGE = (
+    "Tiempo límite de 2 minutos alcanzado sin una solución factible utilizable."
+)
+
+
 class MiniZincError(RuntimeError):
     """Raised when MiniZinc cannot produce a usable MinPol solution."""
 
@@ -26,6 +37,7 @@ class OptimizationResult:
     movements: tuple[tuple[int, ...], ...]
     budget_used: float | None
     moves_total: int
+    timed_out: bool = False
 
 
 _ALIASES = {
@@ -154,7 +166,12 @@ def _as_integer_vector(value, count: int, label: str) -> tuple[int, ...]:
     return tuple(result)
 
 
-def _decode_result(stdout: str, data: ProjectData) -> OptimizationResult:
+def _decode_result(
+    stdout: str,
+    data: ProjectData,
+    *,
+    timed_out: bool = False,
+) -> OptimizationResult:
     candidates = []
     text_outputs = []
     for line in stdout.splitlines():
@@ -189,6 +206,8 @@ def _decode_result(stdout: str, data: ProjectData) -> OptimizationResult:
         for payload in candidates
         if _normalize_key(str(payload.get("type", ""))) == "status"
     ]
+    # MiniZinc reports a bounded optimization stopped before proving optimality as UNKNOWN.
+    solver_timed_out = any(status.upper() == "UNKNOWN" for status in solver_statuses)
     for payload in reversed(candidates):
         polarization = _find_value(payload, _ALIASES["polarization"])
         movements_value = _find_value(payload, _ALIASES["movements"])
@@ -249,10 +268,13 @@ def _decode_result(stdout: str, data: ProjectData) -> OptimizationResult:
             movements,
             budget_used,
             moves_total,
+            timed_out or solver_timed_out,
         )
 
     if "UNSATISFIABLE" in solver_statuses:
         raise MiniZincError("MiniZinc no encontró una solución que cumpla las restricciones.")
+    if solver_timed_out:
+        raise MiniZincError(TIMEOUT_NO_SOLUTION_MESSAGE)
     raise MiniZincError(
         "MiniZinc terminó, pero no se encontró una solución JSON utilizable. "
         "El output de Proyecto.mzn debe incluir polarization_final, la matriz x "
@@ -284,9 +306,9 @@ def run_minizinc(
     data: ProjectData,
     app_directory: str | Path,
     *,
-    time_limit_ms: int | None = None,
+    time_limit_ms: int = MINIZINC_TIME_LIMIT_MS,
 ) -> tuple[OptimizationResult, Path]:
-    if time_limit_ms is not None and time_limit_ms <= 0:
+    if time_limit_ms <= 0:
         raise ValueError("time_limit_ms debe ser un entero positivo.")
 
     directory = Path(app_directory)
@@ -307,8 +329,7 @@ def run_minizinc(
     model_path = model_directory / "Proyecto.mzn"
     dzn_path = write_dzn(data, model_directory / "DatosProyecto.dzn")
     command = [_find_minizinc(), "--solver", "gecode", "--json-stream"]
-    if time_limit_ms is not None:
-        command.extend(["--time-limit", str(time_limit_ms)])
+    command.extend(["--time-limit", str(time_limit_ms)])
     command.extend([str(model_path), str(dzn_path)])
     try:
         completed = subprocess.run(
@@ -319,11 +340,27 @@ def run_minizinc(
             errors="replace",
             check=False,
             cwd=model_directory,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired as exc:
+        partial_output = exc.stdout if exc.stdout is not None else exc.output
+        if isinstance(partial_output, bytes):
+            partial_output = partial_output.decode("utf-8", errors="replace")
+        try:
+            result = _decode_result(partial_output or "", data, timed_out=True)
+        except MiniZincError as decode_error:
+            raise MiniZincError(TIMEOUT_NO_SOLUTION_MESSAGE) from decode_error
+        return result, dzn_path
     except OSError as exc:
         raise MiniZincError(f"No se pudo iniciar MiniZinc: {exc}") from exc
 
     if completed.returncode != 0:
+        try:
+            result = _decode_result(completed.stdout, data)
+        except MiniZincError:
+            result = None
+        if result is not None and result.timed_out:
+            return result, dzn_path
         details = (completed.stderr or completed.stdout).strip()
         if len(details) > 2500:
             details = details[-2500:]

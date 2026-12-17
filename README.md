@@ -33,7 +33,14 @@
    segundos; se valida la factibilidad, pero ese límite no certifica optimalidad.
 
 El selector `.mpl` y la resolución MiniZinc se ejecutan en hilos secundarios.
-Los errores de formato, configuración o ejecución se muestran en la interfaz.
+Cada resolución de la interfaz tiene un límite de MiniZinc de 2 minutos y una
+salvaguarda de 125 segundos en Python. Si el solver devuelve una solución
+factible al alcanzar el límite, la interfaz la muestra con el aviso
+`Solución Factible (Timeout 2 min)`; los errores de formato, configuración o
+ejecución se muestran como errores.
+La matriz de movimientos mantiene fijos los encabezados y permite desplazarse
+en ambos ejes con la rueda del ratón (usa Shift para el eje horizontal); las
+celdas con movimientos muestran su detalle al pasar el cursor.
 El programa busca primero `Proyecto.mzn` en la carpeta raíz y guarda allí
 `DatosProyecto.dzn`, junto al modelo. Si no está, busca ambos en la carpeta GUI.
 

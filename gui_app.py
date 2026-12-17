@@ -12,7 +12,12 @@ from tkinter import filedialog, TclError
 
 import pygame
 
-from minizinc_runner import MiniZincError, OptimizationResult, run_minizinc
+from minizinc_runner import (
+    TIMEOUT_STATUS_MESSAGE,
+    MiniZincError,
+    OptimizationResult,
+    run_minizinc,
+)
 from mpl_parser import MplFormatError, ProjectData, read_mpl_file
 
 
@@ -28,7 +33,7 @@ COLOR_MUTED = (154, 160, 190)
 COLOR_ACCENT = (100, 223, 223)
 COLOR_MAGENTA = (214, 90, 180)
 COLOR_BLUE = (87, 154, 238)
-COLOR_GRID = (54, 53, 89)
+COLOR_GRID = (55, 52, 90)
 APP_DIRECTORY = Path(__file__).resolve().parent
 
 
@@ -50,6 +55,13 @@ class MinPolApp:
         self.heading_font = pygame.font.SysFont("segoeui", 23, bold=True)
         self.title_font = pygame.font.SysFont("segoeui", 26, bold=True)
         self.events: queue.Queue = queue.Queue()
+        self.mouse_position = pygame.mouse.get_pos()
+        self.matrix_scroll_x = 0
+        self.matrix_scroll_y = 0
+        self._matrix_fonts: dict[int, pygame.font.Font] = {}
+        self._matrix_text_cache: dict[
+            tuple[int, str, tuple[int, int, int]], pygame.Surface
+        ] = {}
         self.data: ProjectData | None = None
         self.result: OptimizationResult | None = None
         self.source_name = "Ningún archivo cargado"
@@ -76,13 +88,42 @@ class MinPolApp:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 self.running = False
-            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                for button in self.buttons:
-                    if button.rect.collidepoint(event.pos):
-                        if button.action == "load":
-                            self._start_file_dialog()
-                        elif button.action == "solve":
-                            self._start_solver()
+            elif event.type == pygame.MOUSEMOTION:
+                self.mouse_position = event.pos
+            elif event.type == pygame.MOUSEWHEEL:
+                mouse_position = getattr(event, "pos", pygame.mouse.get_pos())
+                self.mouse_position = mouse_position
+                if self._movement_table_viewport().collidepoint(mouse_position):
+                    modifiers = getattr(event, "mod", pygame.key.get_mods())
+                    horizontal = event.x
+                    vertical = event.y
+                    if modifiers & pygame.KMOD_SHIFT and horizontal == 0:
+                        horizontal, vertical = vertical, 0
+                    self._scroll_movement_table(
+                        -horizontal * 2 * self._movement_cell_size(),
+                        -vertical * 2 * self._movement_cell_size(),
+                    )
+            elif event.type == pygame.MOUSEBUTTONDOWN:
+                self.mouse_position = event.pos
+                if event.button in (4, 5):
+                    if self._movement_table_viewport().collidepoint(event.pos):
+                        direction = -1 if event.button == 4 else 1
+                        modifiers = pygame.key.get_mods()
+                        if modifiers & pygame.KMOD_SHIFT:
+                            self._scroll_movement_table(
+                                direction * 2 * self._movement_cell_size(), 0
+                            )
+                        else:
+                            self._scroll_movement_table(
+                                0, direction * 2 * self._movement_cell_size()
+                            )
+                elif event.button == 1:
+                    for button in self.buttons:
+                        if button.rect.collidepoint(event.pos):
+                            if button.action == "load":
+                                self._start_file_dialog()
+                            elif button.action == "solve":
+                                self._start_solver()
 
     def _process_worker_events(self) -> None:
         while True:
@@ -95,6 +136,9 @@ class MinPolApp:
                 path, data = payload
                 self.data = data
                 self.result = None
+                self.matrix_scroll_x = 0
+                self.matrix_scroll_y = 0
+                self._matrix_text_cache.clear()
                 self.source_name = Path(path).name
                 self.status = "Datos validados. Listo para ejecutar MiniZinc."
                 self.status_color = COLOR_ACCENT
@@ -109,7 +153,14 @@ class MinPolApp:
                 self.loading = False
             elif kind == "solved":
                 self.result, dzn_path = payload
-                self.status = f"Solución recibida. Datos: {dzn_path.name}"
+                self.matrix_scroll_x = 0
+                self.matrix_scroll_y = 0
+                self._matrix_text_cache.clear()
+                self.status = (
+                    TIMEOUT_STATUS_MESSAGE
+                    if self.result.timed_out
+                    else f"Solución recibida. Datos: {dzn_path.name}"
+                )
                 self.status_color = COLOR_ACCENT
                 self.solving = False
             elif kind == "solve_error":
@@ -241,8 +292,7 @@ class MinPolApp:
     def _draw_chart_panel(self) -> None:
         rect = pygame.Rect(290, 112, 600, 352)
         self._panel(rect, "Distribución por opinión", "Población inicial y final")
-        chart = pygame.Rect(322, 190, 538, 190)
-        pygame.draw.line(self.screen, COLOR_BORDER, (chart.left, chart.bottom), (chart.right, chart.bottom), 1)
+        chart = pygame.Rect(352, 204, 508, 176)
 
         if self.data is None:
             self._center_text(
@@ -257,13 +307,42 @@ class MinPolApp:
 
         initial = self.data.p
         final = self.result.p_final if self.result else tuple(0 for _ in initial)
-        maximum = max(max(initial, default=0), max(final, default=0), 1)
+        maximum = self._chart_maximum(max(max(initial, default=0), max(final, default=0), 1))
+        num_ticks = 5
+        step = maximum / num_ticks
+        for tick_index in range(num_ticks + 1):
+            tick_value = tick_index * step
+            y = round(chart.bottom - (tick_value / maximum) * chart.height)
+            pygame.draw.line(self.screen, COLOR_GRID, (chart.left, y), (chart.right, y), 1)
+            self._text(
+                str(int(tick_value)),
+                chart.left - 8,
+                y - self.small_font.get_height() // 2,
+                self.small_font,
+                COLOR_TEXT,
+                right=True,
+            )
+        pygame.draw.line(
+            self.screen,
+            COLOR_BORDER,
+            (chart.left, chart.top),
+            (chart.left, chart.bottom),
+            1,
+        )
+        pygame.draw.line(
+            self.screen,
+            COLOR_BORDER,
+            (chart.left, chart.bottom),
+            (chart.right, chart.bottom),
+            1,
+        )
+
         group_width = chart.width / self.data.m
         bar_width = max(2, min(22, int((group_width - 10) / 2)))
         for index, (start_value, end_value) in enumerate(zip(initial, final)):
             center = chart.left + group_width * (index + 0.5)
-            start_height = (chart.height - 16) * start_value / maximum
-            end_height = (chart.height - 16) * end_value / maximum
+            start_height = int((start_value / maximum) * chart.height)
+            end_height = int((end_value / maximum) * chart.height)
             x1 = int(center - bar_width - 2)
             x2 = int(center + 2)
             if start_value:
@@ -289,12 +368,36 @@ class MinPolApp:
                     COLOR_MUTED,
                 )
 
-        self._text(f"Escala máx. {maximum}", 324, 171, self.small_font, COLOR_MUTED)
+        self._text("Población (personas)", 322, 181, self.small_font, COLOR_MUTED)
+        self._text(f"Máx. {maximum}", chart.right, 181, self.small_font, COLOR_MUTED, right=True)
         self._draw_legend()
         self._draw_status()
 
+    @staticmethod
+    def _chart_maximum(maximum: int) -> int:
+        if maximum <= 1:
+            return 1
+        magnitude = 10 ** (len(str(maximum)) - 1)
+        return ((maximum + magnitude - 1) // magnitude) * magnitude
+
     def _draw_status(self) -> None:
         message = self.status.replace("\r", " ").replace("\n", " ")
+        if message == TIMEOUT_STATUS_MESSAGE:
+            self._text(
+                "Tiempo límite de 2 minutos alcanzado.",
+                322,
+                434,
+                self.small_font,
+                self.status_color,
+            )
+            self._text(
+                "Mostrando la mejor solución factible encontrada.",
+                322,
+                449,
+                self.small_font,
+                self.status_color,
+            )
+            return
         self._text(
             self._ellipsize(message, 82),
             322,
@@ -314,7 +417,12 @@ class MinPolApp:
 
     def _draw_results_panel(self) -> None:
         rect = pygame.Rect(906, 112, 350, 352)
-        self._panel(rect, "Resultados", "Resumen de optimización")
+        subtitle = (
+            "Solución Factible (Timeout 2 min)"
+            if self.result is not None and self.result.timed_out
+            else "Resumen de optimización"
+        )
+        self._panel(rect, "Resultados", subtitle)
         self._text("POLARIZACIÓN FINAL MÍNIMA", 928, 177, self.small_font, COLOR_ACCENT)
 
         if self.result:
@@ -364,42 +472,223 @@ class MinPolApp:
             )
             return
 
-        limit = min(self.data.m, 10)
-        table_left = 46
-        table_top = 558
-        label_width = 92
-        cell_width = min(72, (1170 - label_width) // limit)
-        row_height = min(15, 110 // (limit + 1))
-        self._text("Origen \\ Destino", table_left, table_top - 2, self.small_font, COLOR_ACCENT)
-        for col in range(limit):
-            x = table_left + label_width + col * cell_width
-            self._center_text(
-                str(col + 1),
-                pygame.Rect(x, table_top - 2, cell_width, 18),
-                self.small_font,
-                COLOR_ACCENT,
-            )
-        for row in range(limit):
-            y = table_top + 22 + row * row_height
-            self._text(f"Opinión {row + 1}", table_left, y, self.small_font, COLOR_MUTED)
-            for col in range(limit):
-                x = table_left + label_width + col * cell_width
+        count = self.data.m
+        viewport = self._movement_table_viewport()
+        top_header = pygame.Rect(viewport.x, 548, viewport.width, 24)
+        row_header = pygame.Rect(42, viewport.y, 82, viewport.height)
+        corner = pygame.Rect(row_header.x, top_header.y, row_header.width, top_header.height)
+        cell_size = self._movement_cell_size()
+        font_size = 12 if count > 8 else 13
+        content_width = count * cell_size
+        content_height = count * cell_size
+        self.matrix_scroll_x = min(
+            self.matrix_scroll_x, max(0, content_width - viewport.width)
+        )
+        self.matrix_scroll_y = min(
+            self.matrix_scroll_y, max(0, content_height - viewport.height)
+        )
+
+        pygame.draw.rect(self.screen, COLOR_PANEL, viewport)
+        old_clip = self.screen.get_clip()
+        self.screen.set_clip(viewport)
+        first_col = self.matrix_scroll_x // cell_size
+        last_col = min(
+            count,
+            (self.matrix_scroll_x + viewport.width + cell_size - 1) // cell_size,
+        )
+        first_row = self.matrix_scroll_y // cell_size
+        last_row = min(
+            count,
+            (self.matrix_scroll_y + viewport.height + cell_size - 1) // cell_size,
+        )
+        for row in range(first_row, last_row):
+            y = viewport.y + row * cell_size - self.matrix_scroll_y
+            for col in range(first_col, last_col):
+                x = viewport.x + col * cell_size - self.matrix_scroll_x
+                cell = pygame.Rect(x, y, cell_size, cell_size)
                 amount = self.result.movements[row][col]
-                color = COLOR_ACCENT if row == col else COLOR_TEXT
-                self._center_text(
+                pygame.draw.rect(self.screen, COLOR_GRID, cell, 1)
+                value_surface = self._fit_matrix_text_surface(
                     str(amount),
-                    pygame.Rect(x, y - 1, cell_width, 18),
-                    self.small_font,
-                    color,
+                    font_size,
+                    COLOR_ACCENT if row == col else COLOR_TEXT,
+                    cell.width - 4,
                 )
-        if self.data.m > limit:
-            self._text(
-                f"Mostrando {limit} de {self.data.m} opiniones.",
-                1000,
-                663,
-                self.small_font,
-                COLOR_MUTED,
+                cell_clip = self.screen.get_clip()
+                self.screen.set_clip(cell.clip(viewport))
+                self.screen.blit(value_surface, value_surface.get_rect(center=cell.center))
+                self.screen.set_clip(cell_clip)
+
+        mouse_x, mouse_y = self.mouse_position
+        hovered = None
+        if viewport.collidepoint(mouse_x, mouse_y):
+            row = (mouse_y - viewport.y + self.matrix_scroll_y) // cell_size
+            col = (mouse_x - viewport.x + self.matrix_scroll_x) // cell_size
+            if row < count and col < count:
+                amount = self.result.movements[row][col]
+                if amount > 0:
+                    hovered = (row, col, amount)
+                    cell = pygame.Rect(
+                        viewport.x + col * cell_size - self.matrix_scroll_x,
+                        viewport.y + row * cell_size - self.matrix_scroll_y,
+                        cell_size,
+                        cell_size,
+                    )
+                    pygame.draw.rect(self.screen, COLOR_ACCENT, cell, 2)
+        self.screen.set_clip(old_clip)
+
+        pygame.draw.rect(self.screen, COLOR_BORDER, top_header)
+        self.screen.set_clip(top_header)
+        for col in range(first_col, last_col):
+            x = viewport.x + col * cell_size - self.matrix_scroll_x
+            header_cell = pygame.Rect(x, top_header.y, cell_size, top_header.height)
+            self._center_matrix_text(
+                f"Op {col + 1}",
+                header_cell,
+                font_size,
+                COLOR_ACCENT,
+                max_width=cell_size - 2,
             )
+        self.screen.set_clip(old_clip)
+
+        pygame.draw.rect(self.screen, COLOR_BORDER, row_header)
+        self.screen.set_clip(row_header)
+        for row in range(first_row, last_row):
+            y = viewport.y + row * cell_size - self.matrix_scroll_y
+            header_cell = pygame.Rect(row_header.x, y, row_header.width, cell_size)
+            self._center_matrix_text(f"Op {row + 1}", header_cell, font_size, COLOR_ACCENT)
+        self.screen.set_clip(old_clip)
+
+        pygame.draw.rect(self.screen, COLOR_BORDER, corner)
+        self._center_matrix_text("Origen", corner, font_size, COLOR_ACCENT)
+        pygame.draw.rect(self.screen, COLOR_BORDER, viewport, 1)
+
+        if count > 10:
+            horizontal_track = pygame.Rect(viewport.x, 681, viewport.width, 7)
+            vertical_track = pygame.Rect(1227, viewport.y, 7, viewport.height)
+            self._draw_matrix_scrollbar(
+                horizontal_track, content_width, viewport.width, self.matrix_scroll_x, True
+            )
+            self._draw_matrix_scrollbar(
+                vertical_track, content_height, viewport.height, self.matrix_scroll_y, False
+            )
+
+        if hovered is not None:
+            row, col, amount = hovered
+            self._draw_matrix_tooltip(
+                f"Op {row + 1} -> Op {col + 1}: {amount} personas",
+                mouse_x,
+                mouse_y,
+            )
+
+    @staticmethod
+    def _movement_table_viewport() -> pygame.Rect:
+        return pygame.Rect(124, 572, 1098, 106)
+
+    def _movement_cell_size(self) -> int:
+        available_width = self._movement_table_viewport().width
+        count = self.data.m if self.data is not None else 1
+        return max(18, min(36, int(available_width / (count + 1))))
+
+    def _scroll_movement_table(self, delta_x: int, delta_y: int) -> None:
+        if self.data is None:
+            return
+        viewport = self._movement_table_viewport()
+        content_size = self.data.m * self._movement_cell_size()
+        self.matrix_scroll_x = max(
+            0, min(content_size - viewport.width, self.matrix_scroll_x + delta_x)
+        )
+        self.matrix_scroll_y = max(
+            0, min(content_size - viewport.height, self.matrix_scroll_y + delta_y)
+        )
+
+    def _matrix_text_surface(
+        self,
+        value: str,
+        font_size: int,
+        color: tuple[int, int, int],
+    ) -> pygame.Surface:
+        cache_key = (font_size, value, color)
+        surface = self._matrix_text_cache.get(cache_key)
+        if surface is None:
+            font = self._matrix_fonts.get(font_size)
+            if font is None:
+                font = pygame.font.SysFont("segoeui", font_size)
+                self._matrix_fonts[font_size] = font
+            surface = font.render(value, True, color)
+            self._matrix_text_cache[cache_key] = surface
+        return surface
+
+    def _fit_matrix_text_surface(
+        self,
+        value: str,
+        font_size: int,
+        color: tuple[int, int, int],
+        max_width: int,
+    ) -> pygame.Surface:
+        fitted_size = font_size
+        surface = self._matrix_text_surface(value, fitted_size, color)
+        while surface.get_width() > max_width and fitted_size > 6:
+            fitted_size -= 1
+            surface = self._matrix_text_surface(value, fitted_size, color)
+        return surface
+
+    def _center_matrix_text(
+        self,
+        value: str,
+        rect: pygame.Rect,
+        font_size: int,
+        color: tuple[int, int, int],
+        *,
+        max_width: int | None = None,
+    ) -> None:
+        surface = (
+            self._matrix_text_surface(value, font_size, color)
+            if max_width is None
+            else self._fit_matrix_text_surface(value, font_size, color, max_width)
+        )
+        self.screen.blit(surface, surface.get_rect(center=rect.center))
+
+    def _draw_matrix_scrollbar(
+        self,
+        track: pygame.Rect,
+        content_size: int,
+        visible_size: int,
+        offset: int,
+        horizontal: bool,
+    ) -> None:
+        pygame.draw.rect(self.screen, COLOR_BORDER, track, border_radius=3)
+        track_length = track.width if horizontal else track.height
+        if content_size <= visible_size:
+            thumb_length = track_length
+            thumb_offset = 0
+        else:
+            thumb_length = max(
+                18, int(track_length * visible_size / content_size)
+            )
+            max_offset = content_size - visible_size
+            thumb_offset = int(
+                (track_length - thumb_length) * offset / max_offset
+            )
+        if horizontal:
+            thumb = pygame.Rect(
+                track.x + thumb_offset, track.y, thumb_length, track.height
+            )
+        else:
+            thumb = pygame.Rect(
+                track.x, track.y + thumb_offset, track.width, thumb_length
+            )
+        pygame.draw.rect(self.screen, COLOR_ACCENT, thumb, border_radius=3)
+
+    def _draw_matrix_tooltip(self, value: str, mouse_x: int, mouse_y: int) -> None:
+        surface = self._matrix_text_surface(value, 13, COLOR_TEXT)
+        tooltip = surface.get_rect()
+        tooltip.inflate_ip(16, 10)
+        tooltip.x = min(mouse_x + 14, WIDTH - tooltip.width - 8)
+        tooltip.y = min(mouse_y + 14, HEIGHT - tooltip.height - 8)
+        pygame.draw.rect(self.screen, COLOR_PANEL, tooltip, border_radius=5)
+        pygame.draw.rect(self.screen, COLOR_ACCENT, tooltip, 1, border_radius=5)
+        self.screen.blit(surface, surface.get_rect(center=tooltip.center))
 
     def _text(
         self,

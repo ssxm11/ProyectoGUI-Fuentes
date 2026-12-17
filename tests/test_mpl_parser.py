@@ -1,4 +1,5 @@
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -71,6 +72,19 @@ class SolverOutputTests(unittest.TestCase):
         self.assertEqual(result.p_final, (5, 5))
         self.assertEqual(result.moves_total, 3)
         self.assertEqual(result.budget_used, 8.5)
+
+    def test_unknown_solver_status_marks_the_available_solution_as_timed_out(self):
+        data = parse_mpl_text(VALID_MPL)
+        output = (
+            '{"type":"solution","output":{"json":'
+            '{"polarization_final":1.25,"x":[[0,2],[1,0]],'
+            '"budget_used":8.5,"moves_total":3}}}\n'
+            '{"type":"status","status":"UNKNOWN"}'
+        )
+
+        result = _decode_result(output, data)
+
+        self.assertTrue(result.timed_out)
 
     def test_derives_distance_weighted_move_count(self):
         data = parse_mpl_text(
@@ -180,6 +194,57 @@ class SolverOutputTests(unittest.TestCase):
                 subprocess_run.call_args.args[0][-2:],
                 [str(project_root / "Proyecto.mzn"), str(dzn_path)],
             )
+            command = subprocess_run.call_args.args[0]
+            self.assertEqual(
+                command[command.index("--time-limit") : command.index("--time-limit") + 2],
+                ["--time-limit", "120000"],
+            )
+            self.assertEqual(subprocess_run.call_args.kwargs["timeout"], 125)
+
+    def test_timeout_returns_last_feasible_solution_from_partial_output(self):
+        data = parse_mpl_text(VALID_MPL)
+        output = (
+            '{"type":"solution","output":{"json":'
+            '{"polarization_final":1.25,"x":[[0,2],[1,0]],'
+            '"budget_used":8.5,"moves_total":3}}}\n'
+            '{"type":"status","status":"UNKNOWN"}'
+        )
+        timeout = subprocess.TimeoutExpired(
+            "minizinc", 125, output=output.encode("utf-8")
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = Path(directory)
+            gui_directory = project_root / "ProyectoGUIFuentes"
+            gui_directory.mkdir()
+            (project_root / "Proyecto.mzn").write_text("% model", encoding="utf-8")
+
+            with patch("minizinc_runner._find_minizinc", return_value="minizinc"), patch(
+                "minizinc_runner.subprocess.run", side_effect=timeout
+            ) as subprocess_run:
+                result, _ = run_minizinc(data, gui_directory)
+
+        self.assertTrue(result.timed_out)
+        self.assertEqual(result.p_final, (5, 5))
+        self.assertEqual(subprocess_run.call_args.kwargs["timeout"], 125)
+
+    def test_timeout_without_partial_solution_is_reported_as_error(self):
+        data = parse_mpl_text(VALID_MPL)
+        timeout = subprocess.TimeoutExpired("minizinc", 125, output=b"")
+
+        with tempfile.TemporaryDirectory() as directory:
+            project_root = Path(directory)
+            gui_directory = project_root / "ProyectoGUIFuentes"
+            gui_directory.mkdir()
+            (project_root / "Proyecto.mzn").write_text("% model", encoding="utf-8")
+
+            with patch("minizinc_runner._find_minizinc", return_value="minizinc"), patch(
+                "minizinc_runner.subprocess.run", side_effect=timeout
+            ):
+                with self.assertRaisesRegex(
+                    MiniZincError, "sin una solución factible utilizable"
+                ):
+                    run_minizinc(data, gui_directory)
 
 
 if __name__ == "__main__":
